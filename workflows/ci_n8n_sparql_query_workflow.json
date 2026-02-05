@@ -1,0 +1,205 @@
+{
+  "name": "CI EPD Query (Webhook -> SPARQL -> PASS/FAIL response)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ci/epd-query",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1440,
+        -96
+      ],
+      "id": "80aff5d7-352e-49fd-a32c-a9d338777fc8",
+      "name": "Webhook (CI Trigger)",
+      "webhookId": "eaa0b904-090e-45d3-91bc-c6897edaacbd"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// In \"Run Once for Each Item\", return ONE item object (not an array).\n\nlet body = $json.body ?? $json;\n\n// If body comes as a string, parse it\nif (typeof body === 'string') {\n  try { body = JSON.parse(body); } catch (e) { body = {}; }\n}\n\nconst countries = (body.countries ?? \"DE,IT\").toString().split(\",\").map(s => s.trim()).filter(Boolean);\nconst modules   = (body.modules ?? \"A1-A3\").toString().split(\",\").map(s => s.trim()).filter(Boolean);\nconst maxENV    = Number(body.maxENV ?? 300);\nconst maxLC     = Number(body.maxLC ?? 3000);\nconst categoryLabel = (body.categoryLabel ?? \"ready mixed concrete\").toString().trim().toLowerCase();\n\nconst countriesIn = countries.map(c => `\"${c}\"`).join(\",\");\nconst modulesIn   = modules.map(m => `\"${m}\"`).join(\",\");\n\nconst sparql = `\nPREFIX ilcd: <https://example.org/ilcd/>\nPREFIX obd: <https://example.org/obd/>\nPREFIX din:  <https://example.org/din276/>\nPREFIX cc: <https://example.org/concreteclass/>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\nPREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>\n\nSELECT\n  (SAMPLE(?nameLit) AS ?Name)\n  (GROUP_CONCAT(DISTINCT ?notation ; separator=\", \") AS ?DIN276CostGroupList)\n  (COALESCE(?SumENV_) AS ?ENV)\n  (COALESCE(?SumLC_) AS ?LC)\n  (SAMPLE(?resourceURLValue) AS ?resourceURL)\nWHERE {\n  ?epd a ilcd:ProcessDataSet ;\n       ilcd:processInformation ?pInfo ;\n       ilcd:modellingAndValidation ?modVal .\n\n  ?pInfo ilcd:dataSetInformation ?dsi .\n  ?dsi ilcd:dataSetName ?dsName .\n  ?dsName ilcd:baseName ?baseName .\n  ?baseName ilcd:value ?nameLit .\n\n  ?modVal ilcd:dataSourcesTreatmentAndRepresentativeness ?dst .\n  ?dst ilcd:otherDSTAR ?dstarRoot .\n  ?dstarRoot ilcd:aniesDSTAR ?dstarEntry .\n  ?dstarEntry ilcd:name \"referenceToOriginalEPD\" ;\n              ilcd:valueDSTAR ?dstarRef .\n  ?dstarRef a ilcd:DSTARReference ;\n            ilcd:resourceURLs ?resourceURLValue .\n\n  ?dsi ilcd:classificationInformation ?ci .\n  ?ci ilcd:classification ?class .\n  ?class ilcd:classEntries ?entry .\n  ?entry a ilcd:ClassificationEntry ;\n         ilcd:value ?entryValue ;\n         obd:hasCanonicalCategory ?canon .\n  ?canon skos:prefLabel ?canonLabel .\n  FILTER(lcase(str(?canonLabel)) = \"${categoryLabel}\")\n\n  ?pInfo ilcd:geography ?geo .\n  ?geo ilcd:locationOfOperationSupplyOrProduction ?loc .\n  ?loc ilcd:location ?country .\n  FILTER(?country IN (${countriesIn}))\n\n  ?epd cc:hasStrengthClassification ?strengthClass .\n  ?strengthClass skos:prefLabel ?strengthLabel .\n  FILTER(STR(?strengthLabel) IN (\"Medium Strength Concrete\"))\n\n  ?epd cc:hasWeightClassification ?densityClass .\n  ?densityClass skos:prefLabel ?densityLabel .\n  FILTER(STR(?densityLabel) IN (\"Normal Weight Concrete\"))\n\n  ?epd din:hasDIN276CostGroup ?cg .\n  ?cg skos:notation ?notation .\n  FILTER(?notation IN (\"322\",\"331\"))\n\n  OPTIONAL {\n    {\n      SELECT ?epd (SUM(DISTINCT ?valEnv) AS ?SumENV)\n      WHERE {\n        OPTIONAL {\n          ?epd ilcd:lciaResults ?lr .\n          ?lr ilcd:LCIAResult ?lciaRes .\n          ?lciaRes ilcd:referenceToLCIAMethodDataSet ?methodDs .\n          ?methodDs ilcd:shortDescription ?methodName .\n          ?methodName ilcd:value ?methodReg .\n          FILTER(regex(?methodReg, \"(GWP-total)\", \"i\"))\n          ?lciaRes ilcd:otherLCIA ?oLCIA .\n          ?oLCIA ilcd:anies ?mValG .\n          ?mValG ilcd:module ?modEnv ;\n                 ilcd:value ?valEnvStr .\n          FILTER(?valEnvStr != \"ND\")\n          BIND(xsd:float(?valEnvStr) AS ?valEnv)\n          FILTER(?modEnv IN (${modulesIn}))\n        }\n      }\n      GROUP BY ?epd\n    }\n    BIND(?SumENV AS ?SumENV_)\n  }\n\n  OPTIONAL {\n    {\n      SELECT ?epd (SUM(DISTINCT ?valLc) AS ?SumLC)\n      WHERE {\n        OPTIONAL {\n          ?epd ilcd:exchanges ?ex .\n          ?ex ilcd:exchange ?exEntry .\n          ?exEntry ilcd:referenceToFlowDataSet ?flowDs .\n          ?flowDs ilcd:shortDescription ?flowName .\n          ?flowName ilcd:value ?flowReg .\n          FILTER(regex(?flowReg, \"(PENRT)\", \"i\"))\n          ?exEntry ilcd:otherEx ?oEx .\n          ?oEx ilcd:anies ?mValLc .\n          ?mValLc ilcd:module ?modLc ;\n                 ilcd:value ?valLcStr .\n          FILTER(?valLcStr != \"ND\")\n          BIND(xsd:float(?valLcStr) AS ?valLc)\n          FILTER(?modLc IN (${modulesIn}))\n        }\n      }\n      GROUP BY ?epd\n    }\n    BIND(?SumLC AS ?SumLC_)\n  }\n}\nGROUP BY ?epd ?SumENV_ ?SumLC_\nHAVING (COALESCE(?SumENV_) < ${maxENV} && COALESCE(?SumLC_) < ${maxLC})\n`;\n\nreturn {\n  json: {\n    params: { countries, modules, maxENV, maxLC, categoryLabel },\n    sparql\n  }\n};\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1200,
+        -96
+      ],
+      "id": "da64c624-c18a-416e-bf71-61d4bc041d44",
+      "name": "Build SPARQL Query"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:3030/ap3/sparql",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "query",
+              "value": "={{$json[\"sparql\"]}}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        -944,
+        -96
+      ],
+      "id": "e991dd8d-3f96-419c-ba17-e0bcc21a6b64",
+      "name": "Fuseki SPARQL"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// In \"Run Once for Each Item\", return ONE item object (not an array).\n\nconst resp = $json;\nconst bindings = resp?.results?.bindings ?? [];\n\nconst rows = bindings.map(b => ({\n  name: b?.Name?.value ?? null,\n  din276: (b?.DIN276CostGroupList?.value ?? \"\").toString().split(\",\").map(s => s.trim()).filter(Boolean).sort(),\n  env: b?.ENV?.value !== undefined ? Number(b.ENV.value) : null,\n  lc:  b?.LC?.value !== undefined ? Number(b.LC.value) : null,\n  resourceURL: b?.resourceURL?.value ?? null,\n}));\n\nconst pass = rows.length > 0;\n\nreturn {\n  json: {\n    pass,\n    matchedCount: rows.length,\n    results: rows\n  }\n};\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -672,
+        -96
+      ],
+      "id": "60e937af-3b49-45da-bc00-34169cf760db",
+      "name": "Evaluate PASS/FAIL"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.pass}}",
+              "value2": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -432,
+        -96
+      ],
+      "id": "d07f6760-2d72-432d-ac62-33876a360136",
+      "name": "IF PASS?"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{$json}}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        -176,
+        -176
+      ],
+      "id": "c7f0945f-5def-4843-a0e0-10653cf27074",
+      "name": "Respond (PASS)"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{$json}}",
+        "options": {
+          "responseCode": 412
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        -176,
+        -16
+      ],
+      "id": "840c23a4-116f-44d5-a870-004d874df2d7",
+      "name": "Respond (FAIL)"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook (CI Trigger)": {
+      "main": [
+        [
+          {
+            "node": "Build SPARQL Query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build SPARQL Query": {
+      "main": [
+        [
+          {
+            "node": "Fuseki SPARQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fuseki SPARQL": {
+      "main": [
+        [
+          {
+            "node": "Evaluate PASS/FAIL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate PASS/FAIL": {
+      "main": [
+        [
+          {
+            "node": "IF PASS?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF PASS?": {
+      "main": [
+        [
+          {
+            "node": "Respond (PASS)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond (FAIL)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "8b3273b2-09ff-4aab-80bb-8d55172e9e9c",
+  "meta": {
+    "instanceId": "72104f87d9886cc50543bdfbc84eff8c6c738cc940475be4f6d4e873c5e15b57"
+  },
+  "id": "RMOsMuepMFhoInDi",
+  "tags": []
+}

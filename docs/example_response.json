@@ -1,0 +1,26 @@
+{
+  "timestamp": "2026-02-05T12:22:12Z",
+  "statusCode": 200,
+  "status": "PASS",
+  "request": {
+    "modules": "A1-A3",
+    "maxENV": 300,
+    "categoryLabel": "ready mixed concrete",
+    "maxLC": 3000,
+    "countries": "DE,IT"
+  },
+  "response": {
+    "pass": true,
+    "matchedCount": 21,
+    "results": [
+      {
+        "name": "",
+        "din276": ["322", "331"],
+        "env": 100,
+        "lc": 500,
+        "resourceURL": ""
+      }
+    ]
+  },
+  "rawBody": null
+}
